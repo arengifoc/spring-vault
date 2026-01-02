@@ -225,7 +225,10 @@ spring:
 - Sin rotación automática
 - Acceso completo para desarrollo
 
-#### Kubernetes (Alternativa)
+#### Kubernetes (Producción)
+
+##### Configuración de la Aplicación
+
 ```yaml
 spring:
   cloud:
@@ -238,65 +241,349 @@ spring:
         service-account-token-file: /var/run/secrets/kubernetes.io/serviceaccount/token
 ```
 
+**Parámetros de Autenticación Kubernetes:**
+
+- **`authentication: KUBERNETES`** - Especifica el método de autenticación a usar
+- **`role`** - Nombre del rol configurado en Vault que define los permisos (ej: `spring-vault-app`)
+- **`kubernetes-path`** - Ruta del método de autenticación en Vault (default: `kubernetes`)
+- **`service-account-token-file`** - Ubicación del JWT del ServiceAccount (default: `/var/run/secrets/kubernetes.io/serviceaccount/token`)
+
+##### Configuración con LifecycleAwareSessionManager
+
+Para un manejo inteligente y automático de sesiones con renovación de tokens, configurar `LifecycleAwareSessionManager`:
+
+```java
+@Configuration
+@EnableVault
+public class VaultConfig extends AbstractVaultConfiguration {
+    
+    @Value("${spring.cloud.vault.uri}")
+    private String vaultUri;
+    
+    @Value("${spring.cloud.vault.kubernetes.role}")
+    private String kubernetesRole;
+    
+    @Value("${spring.cloud.vault.kubernetes.kubernetes-path:kubernetes}")
+    private String kubernetesPath;
+    
+    @Value("${spring.cloud.vault.kubernetes.service-account-token-file}")
+    private String serviceAccountTokenFile;
+    
+    @Override
+    public VaultEndpoint vaultEndpoint() {
+        return VaultEndpoint.from(URI.create(vaultUri));
+    }
+    
+    @Override
+    public ClientAuthentication clientAuthentication() {
+        // Configuración de Kubernetes Authentication
+        KubernetesAuthenticationOptions options = KubernetesAuthenticationOptions
+            .builder()
+            .path(kubernetesPath)
+            .role(kubernetesRole)
+            .jwtSupplier(() -> {
+                try {
+                    return new String(Files.readAllBytes(
+                        Paths.get(serviceAccountTokenFile)));
+                } catch (IOException e) {
+                    throw new VaultException("Failed to read service account token", e);
+                }
+            })
+            .build();
+            
+        return new KubernetesAuthentication(options, restOperations());
+    }
+    
+    @Bean
+    @Override
+    public SessionManager sessionManager() {
+        // LifecycleAwareSessionManager maneja automáticamente:
+        // - Renovación proactiva de tokens antes de expiración
+        // - Re-autenticación automática si el token expira
+        // - Revocación de tokens al shutdown de la aplicación
+        return new LifecycleAwareSessionManager(
+            clientAuthentication(),
+            taskScheduler(),
+            restOperations()
+        );
+    }
+    
+    @Bean
+    public TaskScheduler taskScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(2);
+        scheduler.setThreadNamePrefix("vault-");
+        scheduler.initialize();
+        return scheduler;
+    }
+    
+    @Bean
+    public VaultTemplate vaultTemplate() {
+        return new VaultTemplate(vaultEndpoint(), clientAuthentication(), 
+                                sessionManager());
+    }
+}
+```
+
+**Características de LifecycleAwareSessionManager:**
+
+1. **Renovación Automática de Tokens:**
+   - Monitorea el TTL del token actual
+   - Renueva el token automáticamente antes de expiración (por defecto al 80% del TTL)
+   - Evita interrupciones por tokens expirados
+
+2. **Re-autenticación Automática:**
+   - Si falla la renovación, intenta re-autenticarse automáticamente
+   - Usa el JWT del ServiceAccount para obtener nuevo token de Vault
+   - Transparente para la aplicación
+
+3. **Gestión del Ciclo de Vida:**
+   - Revoca tokens al apagar la aplicación (shutdown graceful)
+   - Limpia recursos apropiadamente
+   - Sigue las mejores prácticas de seguridad
+
+4. **Configuración del TaskScheduler:**
+   - Necesario para ejecutar tareas de renovación en background
+   - Pool de threads dedicado para operaciones de Vault
+   - Configurable según necesidades de la aplicación
+
+##### Flujo de Autenticación en Kubernetes
+
 **Diferencias clave:**
 
 1. **Método de Autenticación:**
    - **Local:** Token estático (`TokenAuthentication`)
    - **Kubernetes:** Service Account JWT (`KubernetesAuthentication`)
 
-2. **Flujo de Autenticación en Kubernetes:**
-   ```java
-   // Automático con Spring Vault
-   // 1. Lee el JWT del ServiceAccount desde el filesystem
-   // 2. Envía POST /v1/auth/kubernetes/login con:
-   //    - jwt: <service-account-token>
-   //    - role: spring-vault-app
-   // 3. Recibe token temporal de Vault
-   // 4. Usa token para operaciones subsequentes
+2. **Flujo Detallado:**
+   ```
+   1. Spring Boot App inicia en Kubernetes Pod
+   2. KubernetesAuthentication lee JWT del archivo:
+      /var/run/secrets/kubernetes.io/serviceaccount/token
+   3. Envía POST /v1/auth/kubernetes/login con:
+      {
+        "jwt": "<service-account-jwt-token>",
+        "role": "spring-vault-app"
+      }
+   4. Vault valida el JWT con Kubernetes API Server
+   5. Vault responde con token temporal + lease info:
+      {
+        "auth": {
+          "client_token": "hvs.CAES...",
+          "lease_duration": 3600,
+          "renewable": true,
+          "policies": ["spring-vault-policy"]
+        }
+      }
+   6. LifecycleAwareSessionManager almacena token y programa renovación
+   7. A los ~2880 segundos (80% de 3600s), renueva automáticamente:
+      POST /v1/auth/token/renew-self
+   8. Aplicación usa token para operaciones transit
    ```
 
-3. **Configuración de Vault para Kubernetes:**
-   ```bash
-   # Habilitar método de auth Kubernetes
-   vault auth enable kubernetes
-   
-   # Configurar Kubernetes auth
-   vault write auth/kubernetes/config \
-     token_reviewer_jwt="<service-account-jwt>" \
-     kubernetes_host="https://kubernetes.default.svc.cluster.local:443" \
-     kubernetes_ca_cert=@ca.crt
-   
-   # Crear rol para la aplicación
-   vault write auth/kubernetes/role/spring-vault-app \
-     bound_service_account_names=spring-vault-sa \
-     bound_service_account_namespaces=default \
-     policies=spring-vault-policy \
-     ttl=1h
-   ```
-   
-   **Referencias de API:**
-   - **Enable Auth Method:** [System Backend - Enable Auth Method](https://developer.hashicorp.com/vault/api-docs/system/auth#enable-auth-method)
-   - **Configure Kubernetes Auth:** [Kubernetes Auth Method - Configure Method](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes#configure-method)
-   - **Create Role:** [Kubernetes Auth Method - Create Role](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes#create-role)
+**Referencias de API:**
+- **Kubernetes Login:** [Kubernetes Auth Method - Login](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes#login)
+- **Token Renewal:** [Token Auth Method - Renew Token](https://developer.hashicorp.com/vault/api-docs/auth/token#renew-a-token-self)
 
-4. **Políticas de Seguridad:**
-   ```hcl
-   # spring-vault-policy.hcl
-   path "transit/encrypt/demo-key" {
-     capabilities = ["update"]
-   }
-   
-   path "transit/decrypt/demo-key" {
-     capabilities = ["update"]
-   }
-   
-   path "transit/keys/demo-key" {
-     capabilities = ["read"]
-   }
-   ```
+##### Configuración de Vault para Kubernetes
 
-5. **Ventajas del Método Kubernetes:**
-   - **Rotación automática:** Tokens se renuevan automáticamente
-   - **Principio de menor privilegio:** Permisos específicos por rol
-   - **Integración nativa:** Usa identidad del pod
-   - **Sin secretos hardcodeados:** No tokens en configuración
+**Paso 1: Habilitar el método de autenticación Kubernetes**
+```bash
+vault auth enable kubernetes
+```
+
+**Paso 2: Configurar la integración con Kubernetes**
+```bash
+# Obtener el JWT del revisor de tokens (desde dentro del cluster)
+TOKEN_REVIEWER_JWT=$(kubectl get secret vault-auth-token -n vault \
+  -o jsonpath='{.data.token}' | base64 -d)
+
+# Obtener el certificado CA de Kubernetes
+KUBERNETES_CA_CERT=$(kubectl config view --raw --minify --flatten \
+  -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d)
+
+# Configurar Vault
+vault write auth/kubernetes/config \
+  token_reviewer_jwt="${TOKEN_REVIEWER_JWT}" \
+  kubernetes_host="https://kubernetes.default.svc.cluster.local:443" \
+  kubernetes_ca_cert="${KUBERNETES_CA_CERT}"
+```
+
+**Parámetros de Configuración:**
+- **`token_reviewer_jwt`** - JWT de un ServiceAccount con permisos para validar tokens (TokenReview API)
+- **`kubernetes_host`** - URL del API Server de Kubernetes (desde dentro del cluster)
+- **`kubernetes_ca_cert`** - Certificado CA para verificar la conexión TLS con Kubernetes API
+
+**Paso 3: Crear ServiceAccount en Kubernetes**
+```yaml
+# serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spring-vault-sa
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: role-tokenreview-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: vault-auth
+  namespace: vault
+```
+
+**Paso 4: Crear rol en Vault para la aplicación**
+```bash
+vault write auth/kubernetes/role/spring-vault-app \
+  bound_service_account_names=spring-vault-sa \
+  bound_service_account_namespaces=default \
+  policies=spring-vault-policy \
+  ttl=1h \
+  max_ttl=24h
+```
+
+**Parámetros del Rol:**
+- **`bound_service_account_names`** - Nombres de ServiceAccounts permitidos (puede usar `*` para todos)
+- **`bound_service_account_namespaces`** - Namespaces permitidos (separados por coma)
+- **`policies`** - Políticas de Vault a asignar (definen permisos)
+- **`ttl`** - Tiempo de vida del token (ej: `1h`, `30m`)
+- **`max_ttl`** - TTL máximo para renovaciones
+- **`audience`** (opcional) - Audiencia requerida en el JWT
+
+**Paso 5: Crear política de acceso**
+```bash
+vault policy write spring-vault-policy - <<EOF
+# Permisos para operaciones transit
+path "transit/encrypt/demo-key" {
+  capabilities = ["update"]
+}
+
+path "transit/decrypt/demo-key" {
+  capabilities = ["update"]
+}
+
+path "transit/keys/demo-key" {
+  capabilities = ["read"]
+}
+
+# Permiso para renovar el propio token
+path "auth/token/renew-self" {
+  capabilities = ["update"]
+}
+
+# Permiso para lookup del propio token
+path "auth/token/lookup-self" {
+  capabilities = ["read"]
+}
+EOF
+```
+
+**Paso 6: Deployment con ServiceAccount**
+```yaml
+# deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-vault-app
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: spring-vault-app
+  template:
+    metadata:
+      labels:
+        app: spring-vault-app
+    spec:
+      serviceAccountName: spring-vault-sa  # ServiceAccount asociado
+      containers:
+      - name: app
+        image: spring-vault-transit-demo:1.0.0
+        ports:
+        - containerPort: 8080
+        env:
+        - name: SPRING_CLOUD_VAULT_URI
+          value: "http://vault.vault.svc.cluster.local:8200"
+        - name: SPRING_CLOUD_VAULT_AUTHENTICATION
+          value: "KUBERNETES"
+        - name: SPRING_CLOUD_VAULT_KUBERNETES_ROLE
+          value: "spring-vault-app"
+        - name: SPRING_CLOUD_VAULT_KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE
+          value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        - name: VAULT_TRANSIT_KEY
+          value: "demo-key"
+        volumeMounts:
+        - name: service-account-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+      volumes:
+      - name: service-account-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 7200  # Token se renueva cada 2h
+```
+
+**Referencias de API:**
+- **Enable Auth Method:** [System Backend - Enable Auth Method](https://developer.hashicorp.com/vault/api-docs/system/auth#enable-auth-method)
+- **Configure Kubernetes Auth:** [Kubernetes Auth Method - Configure Method](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes#configure-method)
+- **Create Role:** [Kubernetes Auth Method - Create Role](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes#create-role)
+
+##### Ventajas del Método Kubernetes con LifecycleAwareSessionManager
+
+1. **Seguridad Mejorada:**
+   - No hay tokens hardcodeados en configuración
+   - Tokens temporales con TTL limitado
+   - Principio de menor privilegio mediante políticas granulares
+   - Identidad basada en ServiceAccount de Kubernetes
+
+2. **Gestión Automática:**
+   - Renovación proactiva de tokens sin intervención manual
+   - Re-autenticación automática en caso de fallo
+   - Revocación limpia al apagar la aplicación
+   - Menos riesgo de interrupciones por tokens expirados
+
+3. **Integración Nativa:**
+   - Usa identidad del pod automáticamente
+   - JWT inyectado por Kubernetes
+   - No requiere configuración adicional de credenciales
+   - Compatible con service mesh y políticas de red
+
+4. **Observabilidad:**
+   - Logs detallados de renovaciones y re-autenticaciones
+   - Métricas de salud del SessionManager
+   - Fácil troubleshooting de problemas de autenticación
+
+##### Troubleshooting Autenticación Kubernetes
+
+**Verificar JWT del ServiceAccount:**
+```bash
+kubectl exec -it <pod-name> -- cat /var/run/secrets/kubernetes.io/serviceaccount/token
+```
+
+**Verificar configuración de Vault:**
+```bash
+vault read auth/kubernetes/config
+vault read auth/kubernetes/role/spring-vault-app
+```
+
+**Logs de la aplicación:**
+```bash
+# Buscar mensajes de autenticación y renovación
+kubectl logs <pod-name> | grep -i "vault\|authentication\|session"
+```
+
+**Errores comunes:**
+- **403 Permission denied:** Verificar políticas y binding del rol
+- **Invalid JWT:** ServiceAccount no coincide con `bound_service_account_names`
+- **Connection refused:** Verificar que Vault sea accesible desde el pod
+- **Token renewal failed:** TTL puede ser muy corto, aumentar `max_ttl`
+
+## Seguridad y Mejores Prácticas
