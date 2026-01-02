@@ -104,6 +104,260 @@ vault:
     key-name: ${VAULT_TRANSIT_KEY:demo-key}
 ```
 
+### Configuración TLS/SSL
+
+Para conexiones seguras con Vault (HTTPS), es necesario configurar la validación de certificados TLS.
+
+#### Opción 1: Usando Truststore (Recomendado para Producción)
+
+```yaml
+spring:
+  cloud:
+    vault:
+      uri: https://vault.example.com:8200  # Usar HTTPS
+      ssl:
+        trust-store: file:/etc/vault/certs/truststore.jks
+        trust-store-password: ${TRUSTSTORE_PASSWORD}
+        trust-store-type: JKS  # Opcional: JKS (default), PKCS12
+```
+
+**Parámetros SSL disponibles:**
+- `trust-store` - Ruta al Java KeyStore con certificados CA confiables
+- `trust-store-password` - Contraseña del truststore (usar variable de entorno)
+- `trust-store-type` - Tipo de keystore: `JKS`, `PKCS12`, `PEM`
+
+**Crear truststore desde certificado CA:**
+```bash
+# Desde certificado PEM
+keytool -import -trustcacerts \
+  -alias vault-ca \
+  -file /path/to/vault-ca.crt \
+  -keystore truststore.jks \
+  -storepass changeit
+
+# Verificar contenido
+keytool -list -keystore truststore.jks -storepass changeit
+```
+
+#### Opción 2: Usando Certificado PEM Directamente
+
+```yaml
+spring:
+  cloud:
+    vault:
+      uri: https://vault.example.com:8200
+      ssl:
+        cert-auth-path: file:/etc/vault/certs/ca.crt
+```
+
+#### Opción 3: Configuración Programática con SslConfiguration
+
+Para casos más complejos, configurar en `VaultConfig.java`:
+
+```java
+@Configuration
+@EnableVault
+public class VaultConfig extends AbstractVaultConfiguration {
+    
+    @Value("${spring.cloud.vault.uri}")
+    private String vaultUri;
+    
+    @Value("${spring.cloud.vault.ssl.trust-store:}")
+    private String trustStore;
+    
+    @Value("${spring.cloud.vault.ssl.trust-store-password:}")
+    private String trustStorePassword;
+    
+    @Override
+    public VaultEndpoint vaultEndpoint() {
+        return VaultEndpoint.from(URI.create(vaultUri));
+    }
+    
+    @Override
+    public ClientAuthentication clientAuthentication() {
+        return new TokenAuthentication(vaultToken);
+    }
+    
+    @Override
+    public SslConfiguration sslConfiguration() {
+        if (StringUtils.hasText(trustStore)) {
+            KeyStoreConfiguration keystore = KeyStoreConfiguration.of(
+                new FileSystemResource(trustStore),
+                trustStorePassword.toCharArray()
+            );
+            return SslConfiguration.forTrustStore(keystore);
+        }
+        
+        // Sin configuración TLS (solo para desarrollo)
+        return SslConfiguration.unconfigured();
+    }
+}
+```
+
+**Cargar certificado PEM personalizado:**
+```java
+@Override
+public SslConfiguration sslConfiguration() {
+    try {
+        // Cargar certificado CA desde classpath o filesystem
+        Resource caResource = new ClassPathResource("vault-ca.crt");
+        // O: new FileSystemResource("/etc/vault/certs/ca.crt")
+        
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        Certificate cert = cf.generateCertificate(caResource.getInputStream());
+        
+        // Crear truststore en memoria
+        KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        trustStore.load(null, null);
+        trustStore.setCertificateEntry("vault-ca", cert);
+        
+        return SslConfiguration.create(trustStore);
+    } catch (Exception e) {
+        throw new VaultException("Failed to load CA certificate", e);
+    }
+}
+```
+
+#### Configuración en Kubernetes
+
+**ConfigMap con certificado CA:**
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-ca-cert
+  namespace: default
+data:
+  ca.crt: |
+    -----BEGIN CERTIFICATE-----
+    MIIDXTCCAkWgAwIBAgIJAKL3Xz...
+    -----END CERTIFICATE-----
+```
+
+**Deployment con certificado montado:**
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-vault-app
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: spring-vault-transit-demo:1.0.0
+        env:
+        - name: SPRING_CLOUD_VAULT_URI
+          value: "https://vault.vault.svc.cluster.local:8200"
+        - name: SPRING_CLOUD_VAULT_SSL_CERT_AUTH_PATH
+          value: "file:/etc/vault/certs/ca.crt"
+        volumeMounts:
+        - name: vault-ca
+          mountPath: /etc/vault/certs
+          readOnly: true
+      volumes:
+      - name: vault-ca
+        configMap:
+          name: vault-ca-cert
+```
+
+**Con Secret para truststore:**
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vault-tls-secret
+type: Opaque
+data:
+  truststore.jks: <base64-encoded-jks>
+  truststore-password: Y2hhbmdlaXQ=  # base64 de "changeit"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spring-vault-app
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: spring-vault-transit-demo:1.0.0
+        env:
+        - name: SPRING_CLOUD_VAULT_URI
+          value: "https://vault.vault.svc.cluster.local:8200"
+        - name: SPRING_CLOUD_VAULT_SSL_TRUST_STORE
+          value: "file:/etc/vault/certs/truststore.jks"
+        - name: SPRING_CLOUD_VAULT_SSL_TRUST_STORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: vault-tls-secret
+              key: truststore-password
+        volumeMounts:
+        - name: vault-truststore
+          mountPath: /etc/vault/certs
+          readOnly: true
+      volumes:
+      - name: vault-truststore
+        secret:
+          secretName: vault-tls-secret
+          items:
+          - key: truststore.jks
+            path: truststore.jks
+```
+
+#### Deshabilitar Verificación TLS (Solo Desarrollo)
+
+```yaml
+spring:
+  cloud:
+    vault:
+      uri: https://localhost:8200
+      ssl:
+        enabled-protocols: TLSv1.2,TLSv1.3
+        verify: false  # NUNCA usar en producción
+```
+
+**O mediante código:**
+```java
+@Override
+public SslConfiguration sslConfiguration() {
+    // ADVERTENCIA: Solo para desarrollo local
+    return SslConfiguration.create(
+        SSLContext.getDefault(),
+        (hostname, session) -> true  // Trust all certificates
+    );
+}
+```
+
+**⚠️ Advertencia de Seguridad:** Deshabilitar la verificación TLS elimina protección contra ataques man-in-the-middle. Solo usar en entornos de desarrollo aislados.
+
+#### Troubleshooting TLS
+
+**Verificar conectividad TLS:**
+```bash
+# Verificar certificado del servidor
+openssl s_client -connect vault.example.com:8200 -showcerts
+
+# Verificar que el CA está en el truststore
+keytool -list -keystore truststore.jks -storepass changeit | grep vault-ca
+
+# Test de conexión desde el pod
+kubectl exec -it <pod-name> -- curl -v https://vault.vault.svc.cluster.local:8200/v1/sys/health
+```
+
+**Errores comunes:**
+- **`SSLHandshakeException`** - Certificado no confiable o expirado
+  - Solución: Verificar que el CA correcto está en el truststore
+  
+- **`CertificateException: No subject alternative names`** - Hostname no coincide
+  - Solución: Verificar que el certificado incluye el hostname/IP en SAN
+  
+- **`FileNotFoundException: truststore.jks`** - Ruta incorrecta
+  - Solución: Verificar que el archivo está montado correctamente en el pod
+
+- **`IOException: Invalid keystore format`** - Formato incorrecto
+  - Solución: Verificar el tipo de keystore (JKS vs PKCS12)
+
 ## Componentes Clave
 
 ### VaultConfig.java
