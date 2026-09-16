@@ -3,7 +3,16 @@ spring:
     name: spring-vault-transit-demo
   vault:
     uri: ${VAULT_URI:http://vault.default.svc.cluster.local:8200}
+    authentication: ${VAULT_AUTH_METHOD:token}
     token: ${VAULT_TOKEN:}
+    kubernetes:
+      path: ${VAULT_KUBERNETES_PATH:kubernetes}
+      role: ${VAULT_KUBERNETES_ROLE:}
+      service-account-token-file: ${VAULT_KUBERNETES_TOKEN_FILE:/var/run/secrets/kubernetes.io/serviceaccount/token}
+    app-role:
+      path: ${VAULT_APPROLE_PATH:approle}
+      role-id: ${VAULT_ROLE_ID:}
+      secret-id: ${VAULT_SECRET_ID:}
     connection-timeout: 5000
     read-timeout: 15000
     config:
