@@ -69,3 +69,6 @@ spring.log
 .env
 .env.local
 .env.*.local
+
+# Java KeyStore files
+*.jks
